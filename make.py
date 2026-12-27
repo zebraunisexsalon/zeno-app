@@ -1,0 +1,322 @@
+import os, shutil, subprocess, urllib.request, tarfile
+
+def w(p, s):
+    os.makedirs(os.path.dirname(p) or '.', exist_ok=True)
+    open(p, 'w', encoding='utf-8').write(s.lstrip())
+
+w('settings.gradle', r'''
+pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+rootProject.name = 'zeno'
+include ':app'
+''')
+w('build.gradle', r'''
+plugins {
+  id 'com.android.application' version '8.5.2' apply false
+  id 'org.jetbrains.kotlin.android' version '2.0.21' apply false
+}
+''')
+w('gradle.properties', 'android.useAndroidX=true\norg.gradle.jvmargs=-Xmx3g\n')
+w('app/build.gradle', r'''
+plugins {
+  id 'com.android.application'
+  id 'org.jetbrains.kotlin.android'
+}
+android {
+  namespace 'com.zebra.zeno'
+  compileSdk 34
+  defaultConfig {
+    applicationId 'com.zebra.zeno'
+    minSdk 26
+    targetSdk 34
+    versionCode((System.getenv('GITHUB_RUN_NUMBER') ?: '1') as int)
+    versionName(System.getenv('GITHUB_RUN_NUMBER') ?: '1')
+    ndk { abiFilters 'arm64-v8a', 'armeabi-v7a' }
+  }
+  signingConfigs {
+    zeno {
+      storeFile file('../zeno.keystore')
+      storePassword 'zenozeno'
+      keyAlias 'zeno'
+      keyPassword 'zenozeno'
+    }
+  }
+  buildTypes { release { signingConfig signingConfigs.zeno; minifyEnabled false } }
+  compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+  kotlinOptions { jvmTarget = '17' }
+  androidResources { noCompress 'onnx' }
+}
+dependencies {
+  implementation files('libs/sherpa-onnx.aar')
+  implementation 'androidx.webkit:webkit:1.11.0'
+}
+''')
+w('app/src/main/AndroidManifest.xml', r'''
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <uses-permission android:name="android.permission.INTERNET"/>
+  <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+  <queries><intent><action android:name="android.speech.RecognitionService"/></intent></queries>
+  <application android:label="Zeno" android:icon="@drawable/icon" android:theme="@style/Z" android:allowBackup="false">
+    <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTask"
+        android:configChanges="orientation|screenSize|keyboardHidden" android:windowSoftInputMode="adjustResize">
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN"/>
+        <category android:name="android.intent.category.LAUNCHER"/>
+      </intent-filter>
+    </activity>
+  </application>
+</manifest>
+''')
+base = '''
+    <item name="android:windowBackground">@color/bg</item>
+    <item name="android:statusBarColor">@color/bg</item>
+    <item name="android:navigationBarColor">@color/bg</item>
+'''
+w('app/src/main/res/values/colors.xml', '<resources><color name="bg">#0E0D12</color></resources>\n')
+w('app/src/main/res/values/styles.xml', '<resources><style name="Z" parent="@android:style/Theme.Material.NoActionBar">' + base + '</style></resources>\n')
+w('app/src/main/res/values-v31/styles.xml', '<resources><style name="Z" parent="@android:style/Theme.Material.NoActionBar">' + base + '<item name="android:windowSplashScreenBackground">@color/bg</item><item name="android:windowSplashScreenAnimatedIcon">@android:color/transparent</item></style></resources>\n')
+
+w('app/src/main/java/com/zebra/zeno/MainActivity.kt', r'''
+package com.zebra.zeno
+
+import android.Manifest
+import android.app.Activity
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioTrack
+import android.os.Bundle
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.Toast
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
+import com.k2fsa.sherpa.onnx.GeneratedAudio
+import com.k2fsa.sherpa.onnx.OfflineTts
+import com.k2fsa.sherpa.onnx.OfflineTtsConfig
+import com.k2fsa.sherpa.onnx.OfflineTtsModelConfig
+import com.k2fsa.sherpa.onnx.OfflineTtsVitsModelConfig
+import org.json.JSONArray
+import java.io.File
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
+
+private const val SITE = "https://zebraunisexsalon.github.io"
+private const val SHIM = """
+(function(){
+var n=window.ZenoNative;
+window.SpeechSynthesisUtterance=function(t){this.text=t};
+Object.defineProperty(window,'speechSynthesis',{configurable:true,value:{
+getVoices:function(){return []},
+speak:function(u){n.postMessage('S'+u.text)},
+cancel:function(){n.postMessage('C')}}});
+function R(){}
+R.prototype.start=function(){
+var r=this;
+window.__zr={
+result:function(a){if(r.onresult)r.onresult({results:[a.map(function(t){return {transcript:t}})]})},
+error:function(e){if(r.onerror)r.onerror({error:e})},
+end:function(){if(r.onend)r.onend()}};
+n.postMessage('L')};
+window.SpeechRecognition=R;
+window.webkitSpeechRecognition=R;
+})();
+"""
+
+class MainActivity : Activity() {
+    private lateinit var web: WebView
+    private var recognizer: SpeechRecognizer? = null
+    private val voiceThread = Executors.newSingleThreadExecutor()
+    private val turn = AtomicInteger()
+    private var tts: OfflineTts? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        web = WebView(this)
+        web.setBackgroundColor(0xFF0E0D12.toInt())
+        web.settings.javaScriptEnabled = true
+        web.settings.domStorageEnabled = true
+        web.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
+                !request.url.toString().startsWith(SITE + "/")
+
+            override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+                if (request.isForMainFrame) {
+                    val page = "<body style='background:#0e0d12;color:#fff;text-align:center;font-size:24px;padding-top:120px'>" +
+                        "<p>इंटरनेट नहीं है</p><a style='color:#ff9ccb' href='" + SITE + "/zeno.html'>दोबारा खोलो</a></body>"
+                    view.loadDataWithBaseURL(null, page, "text/html", "utf-8", null)
+                }
+            }
+        }
+        setContentView(web)
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER) &&
+            WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            WebViewCompat.addWebMessageListener(web, "ZenoNative", setOf(SITE)) { _, message, _, isMainFrame, _ ->
+                val m = message.data
+                if (isMainFrame && m != null && m.isNotEmpty()) {
+                    when (m[0]) {
+                        'S' -> speak(m.substring(1))
+                        'C' -> turn.incrementAndGet()
+                        'L' -> listen()
+                    }
+                }
+            }
+            WebViewCompat.addDocumentStartJavaScript(web, SHIM, setOf(SITE))
+        } else {
+            Toast.makeText(this, "Play Store में Android System WebView अपडेट कीजिए", Toast.LENGTH_LONG).show()
+        }
+        web.loadUrl(SITE + "/zeno.html")
+        voiceThread.execute { loadVoice() }
+        if (!micAllowed()) requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
+    }
+
+    private fun micAllowed() = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
+    private fun js(code: String) = runOnUiThread { web.evaluateJavascript(code, null) }
+
+    private fun copyAsset(path: String, out: File) {
+        val children = assets.list(path) ?: emptyArray()
+        if (children.isEmpty()) {
+            out.parentFile?.mkdirs()
+            assets.open(path).use { i -> out.outputStream().use { o -> i.copyTo(o) } }
+        } else {
+            out.mkdirs()
+            for (c in children) copyAsset(path + "/" + c, File(out, c))
+        }
+    }
+
+    private fun loadVoice() {
+        try {
+            val dir = File(filesDir, "voice")
+            val done = File(filesDir, "voice.ok")
+            if (!done.exists()) {
+                copyAsset("voice", dir)
+                done.createNewFile()
+            }
+            val d = dir.absolutePath
+            val vits = OfflineTtsVitsModelConfig(model = d + "/model.onnx", tokens = d + "/tokens.txt", dataDir = d + "/espeak-ng-data")
+            tts = OfflineTts(config = OfflineTtsConfig(model = OfflineTtsModelConfig(vits = vits, numThreads = 2)))
+        } catch (e: Throwable) {
+            runOnUiThread { Toast.makeText(this, "आवाज़ लोड नहीं हुई", Toast.LENGTH_LONG).show() }
+        }
+    }
+
+    private fun speak(text: String) {
+        val mine = turn.incrementAndGet()
+        voiceThread.execute {
+            try {
+                for (part in text.split(Regex("(?<=[।?!])"))) {
+                    if (mine != turn.get()) break
+                    if (part.isBlank()) continue
+                    val audio = tts?.generate(part, speed = 1.1f) ?: break
+                    if (mine == turn.get()) play(audio, mine)
+                }
+            } catch (e: Throwable) {
+                runOnUiThread { Toast.makeText(this, "आवाज़ नहीं चली", Toast.LENGTH_SHORT).show() }
+            }
+        }
+    }
+
+    private fun play(audio: GeneratedAudio, mine: Int) {
+        val n = audio.samples.size
+        if (n == 0) return
+        val track = AudioTrack.Builder()
+            .setAudioAttributes(AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+            .setAudioFormat(AudioFormat.Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
+                .setSampleRate(audio.sampleRate)
+                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
+            .setBufferSizeInBytes(n * 4)
+            .setTransferMode(AudioTrack.MODE_STATIC)
+            .build()
+        track.write(audio.samples, 0, n, AudioTrack.WRITE_BLOCKING)
+        track.play()
+        val end = System.currentTimeMillis() + n * 1000L / audio.sampleRate + 1500
+        while (mine == turn.get() && track.playbackHeadPosition < n && System.currentTimeMillis() < end) Thread.sleep(20)
+        track.release()
+    }
+
+    private fun fail(code: String) {
+        js("window.__zr&&(__zr.error('" + code + "'),__zr.end())")
+    }
+
+    private fun listen() {
+        turn.incrementAndGet()
+        if (!micAllowed()) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
+            fail("not-allowed")
+            return
+        }
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            fail("no-speech")
+            Toast.makeText(this, "फ़ोन में Google ऐप चालू कीजिए", Toast.LENGTH_LONG).show()
+            return
+        }
+        recognizer?.destroy()
+        val r = SpeechRecognizer.createSpeechRecognizer(this)
+        recognizer = r
+        r.setRecognitionListener(object : RecognitionListener {
+            override fun onResults(results: Bundle) {
+                val list = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                if (list.isNullOrEmpty()) fail("no-speech")
+                else js("window.__zr&&(__zr.result(" + JSONArray(list).toString() + "),__zr.end())")
+            }
+
+            override fun onError(error: Int) {
+                fail(when (error) {
+                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "not-allowed"
+                    SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "network"
+                    else -> "no-speech"
+                })
+            }
+
+            override fun onReadyForSpeech(params: Bundle?) {}
+            override fun onBeginningOfSpeech() {}
+            override fun onRmsChanged(rmsdB: Float) {}
+            override fun onBufferReceived(buffer: ByteArray?) {}
+            override fun onEndOfSpeech() {}
+            override fun onPartialResults(partialResults: Bundle?) {}
+            override fun onEvent(eventType: Int, params: Bundle?) {}
+        })
+        r.startListening(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+            .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "hi-IN")
+            .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5))
+    }
+
+    override fun onPause() {
+        turn.incrementAndGet()
+        recognizer?.destroy()
+        recognizer = null
+        js("window.__zr&&__zr.end()")
+        super.onPause()
+    }
+}
+''')
+
+def get(url, path):
+    os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
+    urllib.request.urlretrieve(url, path)
+
+R = 'https://github.com/k2-fsa/sherpa-onnx/releases/download/'
+get(R + 'v1.12.23/sherpa-onnx-1.12.23.aar', 'app/libs/sherpa-onnx.aar')
+get(R + 'tts-models/vits-piper-hi_IN-pratham-medium.tar.bz2', 'dl/voice.tar.bz2')
+tarfile.open('dl/voice.tar.bz2').extractall('dl', filter='data')
+src = 'dl/vits-piper-hi_IN-pratham-medium'
+dst = 'app/src/main/assets/voice'
+os.makedirs(dst, exist_ok=True)
+shutil.copy(src + '/hi_IN-pratham-medium.onnx', dst + '/model.onnx')
+shutil.copy(src + '/tokens.txt', dst + '/tokens.txt')
+shutil.copytree(src + '/espeak-ng-data', dst + '/espeak-ng-data', dirs_exist_ok=True)
+get('https://zebraunisexsalon.github.io/zeno-512.png', 'app/src/main/res/drawable-nodpi/icon.png')
+
+if not os.path.exists('zeno.keystore'):
+    subprocess.run(['keytool', '-genkeypair', '-keystore', 'zeno.keystore', '-storepass', 'zenozeno', '-keypass', 'zenozeno', '-alias', 'zeno', '-keyalg', 'RSA', '-keysize', '2048', '-validity', '10000', '-dname', 'CN=Zeno'], check=True)

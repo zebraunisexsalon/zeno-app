@@ -106,6 +106,13 @@ import com.k2fsa.sherpa.onnx.OfflineTtsModelConfig
 import com.k2fsa.sherpa.onnx.OfflineTtsVitsModelConfig
 import org.json.JSONArray
 import java.io.File
+import android.media.AudioRecord
+import android.media.MediaRecorder
+import com.k2fsa.sherpa.onnx.FeatureConfig
+import com.k2fsa.sherpa.onnx.KeywordSpotter
+import com.k2fsa.sherpa.onnx.KeywordSpotterConfig
+import com.k2fsa.sherpa.onnx.OnlineModelConfig
+import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -138,6 +145,12 @@ class MainActivity : Activity() {
     private val voiceThread = Executors.newSingleThreadExecutor()
     private val turn = AtomicInteger()
     private var tts: OfflineTts? = null
+
+    @Volatile private var resumed = false
+    @Volatile private var alive = true
+    @Volatile private var micHeld = false
+    @Volatile private var quietUntil = 0L
+    private val speaking = AtomicInteger()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -182,6 +195,7 @@ class MainActivity : Activity() {
         }
         web.loadUrl(SITE + "/zeno.html")
         voiceThread.execute { loadVoice() }
+        Thread { wakeLoop() }.start()
         if (!micAllowed()) requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
     }
 
@@ -245,6 +259,7 @@ class MainActivity : Activity() {
 
     private fun speak(text: String) {
         val mine = turn.incrementAndGet()
+        speaking.incrementAndGet()
         voiceThread.execute {
             try {
                 for (part in text.split(Regex("(?<=[।?!])"))) {
@@ -255,6 +270,9 @@ class MainActivity : Activity() {
                 }
             } catch (e: Throwable) {
                 runOnUiThread { Toast.makeText(this, "आवाज़ नहीं चली", Toast.LENGTH_SHORT).show() }
+            } finally {
+                quietUntil = maxOf(quietUntil, System.currentTimeMillis() + 700)
+                speaking.decrementAndGet()
             }
         }
     }
@@ -281,6 +299,7 @@ class MainActivity : Activity() {
     }
 
     private fun fail(code: String) {
+        quietUntil = System.currentTimeMillis() + 500
         js("window.__zr&&(__zr.error('" + code + "'),__zr.end())")
     }
 
@@ -296,11 +315,17 @@ class MainActivity : Activity() {
             Toast.makeText(this, "फ़ोन में Google ऐप चालू कीजिए", Toast.LENGTH_LONG).show()
             return
         }
+        quietUntil = System.currentTimeMillis() + 20000
+        if (micHeld) {
+            web.postDelayed({ if (resumed) listen() }, 150)
+            return
+        }
         recognizer?.destroy()
         val r = SpeechRecognizer.createSpeechRecognizer(this)
         recognizer = r
         r.setRecognitionListener(object : RecognitionListener {
             override fun onResults(results: Bundle) {
+                quietUntil = System.currentTimeMillis() + 500
                 val list = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 if (list.isNullOrEmpty()) fail("no-speech")
                 else js("window.__zr&&(__zr.result(" + JSONArray(list).toString() + "),__zr.end())")
@@ -328,7 +353,94 @@ class MainActivity : Activity() {
             .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5))
     }
 
+    /* "हाय ज़ेनो": ऐप स्क्रीन पर खुला हो तब फ़ोन के अंदर ही सुनता है, आवाज़ कहीं नहीं भेजता */
+    private fun loadSpotter(): KeywordSpotter? {
+        val prefs = getSharedPreferences("zeno", MODE_PRIVATE)
+        val version = packageManager.getPackageInfo(packageName, 0).versionName
+        val key = "wakeFail" + version
+        val fails = prefs.getInt(key, 0)
+        if (fails >= 2) return null
+        prefs.edit().putInt(key, fails + 1).commit()
+        return try {
+            val transducer = OnlineTransducerModelConfig(encoder = "wake/encoder.onnx", decoder = "wake/decoder.onnx", joiner = "wake/joiner.onnx")
+            val config = KeywordSpotterConfig(
+                featConfig = FeatureConfig(sampleRate = 16000, featureDim = 80),
+                modelConfig = OnlineModelConfig(transducer = transducer, tokens = "wake/tokens.txt", numThreads = 1),
+                maxActivePaths = 8, keywordsFile = "wake/keywords.txt",
+                keywordsScore = 3.0f, keywordsThreshold = 0.05f, numTrailingBlanks = 1)
+            val spotter = KeywordSpotter(assetManager = assets, config = config)
+            prefs.edit().putInt(key, 0).commit()
+            spotter
+        } catch (e: Throwable) {
+            runOnUiThread { Toast.makeText(this, "हाय ज़ेनो चालू नहीं हुआ", Toast.LENGTH_LONG).show() }
+            null
+        }
+    }
+
+    private fun openMic(): AudioRecord? {
+        return try {
+            val min = AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+            val rec = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, 16000, AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT, maxOf(min, 16000))
+            if (rec.state != AudioRecord.STATE_INITIALIZED) { rec.release(); return null }
+            rec.startRecording()
+            rec
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun wakeLoop() {
+        try {
+            val spotter = loadSpotter() ?: return
+            val buf = ShortArray(1600)
+            var rec: AudioRecord? = null
+            var stream = spotter.createStream("")
+            while (alive) {
+                val wanted = resumed && micAllowed() && speaking.get() == 0 && System.currentTimeMillis() > quietUntil
+                if (!wanted) {
+                    rec?.let { it.release(); rec = null; micHeld = false; spotter.reset(stream) }
+                    Thread.sleep(100)
+                    continue
+                }
+                val r = rec ?: openMic().also { rec = it; micHeld = it != null }
+                if (r == null) { Thread.sleep(1000); continue }
+                val n = r.read(buf, 0, buf.size)
+                if (n <= 0) { r.release(); rec = null; micHeld = false; Thread.sleep(500); continue }
+                stream.acceptWaveform(FloatArray(n) { buf[it] / 32768.0f }, 16000)
+                var found = false
+                while (!found && spotter.isReady(stream)) {
+                    spotter.decode(stream)
+                    found = spotter.getResult(stream).keyword.isNotEmpty()
+                }
+                if (found) {
+                    r.release(); rec = null; micHeld = false
+                    spotter.reset(stream)
+                    quietUntil = System.currentTimeMillis() + 2000
+                    js("(function(){var g=document.getElementById('g'),m=document.getElementById('main');if(g&&m&&!m.hidden)g.click()})()")
+                }
+            }
+            rec?.release()
+            stream.release()
+            spotter.release()
+        } catch (e: Throwable) {
+            micHeld = false
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        resumed = true
+        quietUntil = 0L
+    }
+
+    override fun onDestroy() {
+        alive = false
+        super.onDestroy()
+    }
+
     override fun onPause() {
+        resumed = false
         turn.incrementAndGet()
         recognizer?.destroy()
         recognizer = null
@@ -352,6 +464,44 @@ os.makedirs(dst, exist_ok=True)
 shutil.copy(src + '/hi_IN-pratham-medium.onnx', dst + '/model.onnx')
 shutil.copy(src + '/tokens.txt', dst + '/tokens.txt')
 shutil.copytree(src + '/espeak-ng-data', dst + '/espeak-ng-data', dirs_exist_ok=True)
+K = 'sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01'
+get(R + 'kws-models/' + K + '.tar.bz2', 'dl/wake.tar.bz2')
+tarfile.open('dl/wake.tar.bz2').extractall('dl', filter='data')
+wake = 'app/src/main/assets/wake'
+os.makedirs(wake, exist_ok=True)
+P = 'epoch-12-avg-2-chunk-16-left-64'
+shutil.copy(f'dl/{K}/encoder-{P}.int8.onnx', wake + '/encoder.onnx')
+shutil.copy(f'dl/{K}/decoder-{P}.onnx', wake + '/decoder.onnx')
+shutil.copy(f'dl/{K}/joiner-{P}.int8.onnx', wake + '/joiner.onnx')
+shutil.copy(f'dl/{K}/tokens.txt', wake + '/tokens.txt')
+w(wake + '/keywords.txt', '''
+▁HE Y ▁ Z EN O @ZENO
+▁HA I ▁ Z EN O @ZENO
+▁HI ▁ Z EN O @ZENO
+▁HA Y ▁ Z EN O @ZENO
+▁HIGH ▁ Z EN O @ZENO
+▁HE Y ▁ Z IN O @ZENO
+▁HI ▁JE N O @ZENO
+▁HE Y ▁JE N O @ZENO
+▁HIGH ▁ Z IN O @ZENO
+▁HI ▁ Z E EN O @ZENO
+▁HI ▁ Z AN O @ZENO
+▁HI ▁S IN O @ZENO
+▁HA Y ▁SE N O @ZENO
+▁HI ▁ Z EN N OW @ZENO
+▁HA ▁ Z EN O @ZENO
+▁HE ▁ Z IN O @ZENO
+▁HI ▁DE N O @ZENO
+▁HI ▁ Z EN ▁OH @ZENO
+▁HA ▁JE N N O @ZENO
+▁HI ▁G EN O @ZENO
+▁HA Y ▁G IN O @ZENO
+▁HE ▁ Z E E ▁NO @ZENO
+▁ Z EN O @ZENO
+▁ Z IN O @ZENO
+▁JE N O @ZENO
+▁ Z E E ▁NO @ZENO
+''')
 get('https://zebraunisexsalon.github.io/zeno-512.png', 'app/src/main/res/drawable-nodpi/icon.png')
 
 if not os.path.exists('zeno.keystore'):

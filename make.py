@@ -55,6 +55,8 @@ w('app/src/main/AndroidManifest.xml', r'''
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
   <uses-permission android:name="android.permission.INTERNET"/>
   <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+  <uses-permission android:name="android.permission.CALL_PHONE"/>
+  <uses-feature android:name="android.hardware.telephony" android:required="false"/>
   <queries><intent><action android:name="android.speech.RecognitionService"/></intent></queries>
   <application android:label="Zeno" android:icon="@drawable/icon" android:theme="@style/Z" android:allowBackup="false">
     <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTask"
@@ -111,6 +113,7 @@ private const val SITE = "https://zebraunisexsalon.github.io"
 private const val SHIM = """
 (function(){
 var n=window.ZenoNative;
+window.ZenoCall=true;
 window.SpeechSynthesisUtterance=function(t){this.text=t};
 Object.defineProperty(window,'speechSynthesis',{configurable:true,value:{
 getVoices:function(){return []},
@@ -143,8 +146,14 @@ class MainActivity : Activity() {
         web.settings.javaScriptEnabled = true
         web.settings.domStorageEnabled = true
         web.webViewClient = object : WebViewClient() {
-            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
-                !request.url.toString().startsWith(SITE + "/")
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                val u = request.url.toString()
+                if (u.startsWith("tel:")) {
+                    if (request.isForMainFrame && Regex("tel:\\+91[0-9]{10}").matches(u)) call(u)
+                    return true
+                }
+                return !u.startsWith(SITE + "/")
+            }
 
             override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
                 if (request.isForMainFrame) {
@@ -174,6 +183,33 @@ class MainActivity : Activity() {
         web.loadUrl(SITE + "/zeno.html")
         voiceThread.execute { loadVoice() }
         if (!micAllowed()) requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
+    }
+
+    private var wanted: String? = null
+
+    private fun call(number: String) {
+        if (checkSelfPermission(Manifest.permission.CALL_PHONE) != PackageManager.PERMISSION_GRANTED) {
+            wanted = number
+            requestPermissions(arrayOf(Manifest.permission.CALL_PHONE), 2)
+            return
+        }
+        dial(Intent.ACTION_CALL, number)
+    }
+
+    private fun dial(action: String, number: String) {
+        try {
+            startActivity(Intent(action, android.net.Uri.parse(number)))
+        } catch (e: Exception) {
+            Toast.makeText(this, "कॉल नहीं लग पाई", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        val number = wanted
+        if (requestCode != 2 || number == null) return
+        wanted = null
+        val ok = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+        dial(if (ok) Intent.ACTION_CALL else Intent.ACTION_DIAL, number)
     }
 
     private fun micAllowed() = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED

@@ -222,6 +222,12 @@ class ZenoService : Service() {
             Thread { loop() }.start()
             page()
         }
+        /* सूचना का "बोलो" बटन: नाम पुकारे बिना सीधे सुनना */
+        if (intent?.action == "talk" && !busy) {
+            busy = true
+            busySince = System.currentTimeMillis()
+            say("जी, बोलिए रोशन जी।", listenNext = true)
+        }
         return START_NOT_STICKY
     }
 
@@ -230,6 +236,7 @@ class ZenoService : Service() {
         manager.createNotificationChannel(NotificationChannel("zeno", "Zeno", NotificationManager.IMPORTANCE_LOW))
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
         val close = PendingIntent.getService(this, 1, Intent(this, ZenoService::class.java).setAction("close"), PendingIntent.FLAG_IMMUTABLE)
+        val talk = PendingIntent.getService(this, 2, Intent(this, ZenoService::class.java).setAction("talk"), PendingIntent.FLAG_IMMUTABLE)
         val none: Icon? = null
         val note = Notification.Builder(this, "zeno")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
@@ -238,6 +245,7 @@ class ZenoService : Service() {
             .setStyle(Notification.BigTextStyle().bigText(info))
             .setOnlyAlertOnce(true)
             .setContentIntent(open)
+            .addAction(Notification.Action.Builder(none, "🎤 बोलो", talk).build())
             .addAction(Notification.Action.Builder(none, "Close", close).build())
             .setOngoing(true)
             .build()

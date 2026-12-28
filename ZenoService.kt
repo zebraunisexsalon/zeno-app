@@ -28,6 +28,12 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.telecom.TelecomManager
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import com.k2fsa.sherpa.onnx.FeatureConfig
 import com.k2fsa.sherpa.onnx.GeneratedAudio
 import com.k2fsa.sherpa.onnx.KeywordSpotter
@@ -39,6 +45,7 @@ import com.k2fsa.sherpa.onnx.OfflineTtsVitsModelConfig
 import com.k2fsa.sherpa.onnx.OnlineModelConfig
 import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
 import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.text.Normalizer
 
@@ -149,6 +156,16 @@ fun placeCall(c: Context, number: String): Boolean {
     }
 }
 
+private const val PAGE = "https://zebraunisexsalon.github.io"
+/* पीछे वाला पन्ना: ऐप वाले सारे हुक्म यही समझता है */
+private const val OUT_SHIM = """
+window.ZenoCall=true;
+window.ZenoOut=true;
+window.SpeechSynthesisUtterance=function(t){this.text=t};
+Object.defineProperty(window,'speechSynthesis',{configurable:true,value:{
+getVoices:function(){return []},speak:function(){},cancel:function(){}}});
+"""
+
 class ZenoService : Service() {
     private val main = Handler(Looper.getMainLooper())
     @Volatile private var alive = true
@@ -158,6 +175,19 @@ class ZenoService : Service() {
     private var started = false
     private var recognizer: SpeechRecognizer? = null
     private var lock: PowerManager.WakeLock? = null
+    @Volatile private var talking = false
+    private var web: WebView? = null
+    private var pageReady = false
+    private var question: String? = null
+    private var waiting = false
+    private val late = Runnable {
+        if (waiting) {
+            waiting = false
+            question = null
+            closePage()
+            say("माफ़ कीजिए रोशन जी, जवाब नहीं मिला। ज़ेनो खोलकर जाँच लीजिए।")
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -179,6 +209,7 @@ class ZenoService : Service() {
             lock = (getSystemService(Context.POWER_SERVICE) as PowerManager)
                 .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "zeno:wake").apply { acquire() }
             Thread { loop() }.start()
+            page()
         }
         return START_NOT_STICKY
     }
@@ -192,7 +223,7 @@ class ZenoService : Service() {
         val note = Notification.Builder(this, "zeno")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentTitle("Zeno बाहर सुन रहा है")
-            .setContentText("\"हाय ज़ेनो\" बोलकर कॉल कीजिए")
+            .setContentText("\"हाय ज़ेनो\" बोलकर पूछिए")
             .setContentIntent(open)
             .addAction(Notification.Action.Builder(none, "Close", close).build())
             .setOngoing(true)
@@ -210,7 +241,7 @@ class ZenoService : Service() {
             val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
             while (alive) {
                 val now = System.currentTimeMillis()
-                if (busy && (now - busySince > 20000 || Shared.front)) {
+                if (busy && ((!talking && now - busySince > 20000) || Shared.front)) {
                     busy = false
                     main.post { recognizer?.destroy(); recognizer = null }
                 }
@@ -302,18 +333,96 @@ class ZenoService : Service() {
                 return
             }
         }
-        say(if (asked) "माफ़ कीजिए रोशन जी, नाम समझ नहीं आया।" else "रोशन जी, ऐप के बाहर से अभी सिर्फ़ कॉल होती है।")
+        if (asked) say("माफ़ कीजिए रोशन जी, नाम समझ नहीं आया।") else askPage(heard)
+    }
+
+    private fun closePage() {
+        web?.destroy()
+        web = null
+        pageReady = false
+    }
+
+    private fun page(): WebView? {
+        web?.let { return it }
+        return try {
+            if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER) ||
+                !WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) return null
+            val w = WebView(this)
+            w.settings.javaScriptEnabled = true
+            w.settings.domStorageEnabled = true
+            w.webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                    val u = request.url.toString()
+                    if (u.startsWith("tel:")) {
+                        if (request.isForMainFrame && Regex("tel:\\+91[0-9]{10}").matches(u)) placeCall(this@ZenoService, u)
+                        return true
+                    }
+                    return !u.startsWith(PAGE + "/")
+                }
+
+                override fun onPageFinished(view: WebView, url: String) {
+                    if (web !== view) return
+                    pageReady = true
+                    send()
+                }
+
+                override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+                    if (request.isForMainFrame) main.post { if (web === view) closePage() }
+                }
+            }
+            WebViewCompat.addWebMessageListener(w, "ZenoNative", setOf(PAGE)) { _, message, _, isMainFrame, _ ->
+                val m = message.data
+                if (isMainFrame && m != null && m.startsWith("R") && waiting) reply(m.substring(1))
+            }
+            WebViewCompat.addDocumentStartJavaScript(w, OUT_SHIM, setOf(PAGE))
+            w.loadUrl(PAGE + "/zeno.html")
+            web = w
+            w
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun askPage(heard: List<String>) {
+        if (heard.isEmpty()) { say("माफ़ कीजिए रोशन जी, सुनाई नहीं दिया।"); return }
+        if (page() == null) { say("माफ़ कीजिए रोशन जी, ज़ेनो ऐप खोलकर पूछिए।"); return }
+        question = JSONArray(heard).toString()
+        waiting = true
+        busy = true
+        busySince = System.currentTimeMillis()
+        main.removeCallbacks(late)
+        main.postDelayed(late, 17000)
+        if (pageReady) send()
+    }
+
+    private fun send() {
+        val q = question ?: return
+        question = null
+        web?.evaluateJavascript("window.__zask&&__zask(" + q + ")", null)
+    }
+
+    private fun reply(data: String) {
+        waiting = false
+        main.removeCallbacks(late)
+        try {
+            val r = JSONObject(data)
+            say(r.getString("t"), listenNext = r.optBoolean("more"))
+        } catch (e: Exception) {
+            done()
+        }
     }
 
     private fun say(text: String, listenNext: Boolean = false, after: () -> Unit = {}) {
         busy = true
         busySince = System.currentTimeMillis()
+        talking = true
         Thread {
             try {
                 Shared.voice(this)?.generate(text, speed = 1.1f)?.let { audio -> play(audio) { !alive } }
             } catch (e: Throwable) {
             }
             main.post {
+                talking = false
                 if (listenNext && alive) { busySince = System.currentTimeMillis(); hear() }
                 else { done(); if (alive) after() }
             }
@@ -322,6 +431,8 @@ class ZenoService : Service() {
 
     override fun onDestroy() {
         alive = false
+        main.removeCallbacks(late)
+        closePage()
         recognizer?.destroy()
         recognizer = null
         try { lock?.release() } catch (e: Exception) {}

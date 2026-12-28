@@ -181,6 +181,7 @@ class MainActivity : Activity() {
                         'S' -> speak(m.substring(1))
                         'C' -> turn.incrementAndGet()
                         'L' -> listen()
+                        'A' -> listenAgain(0)
                         'Q' -> pushSwitch()
                         'B' -> setOutside(m == "B1")
                         'P' -> prefs(this).edit().putString("contacts", m.substring(1)).apply()
@@ -282,6 +283,13 @@ class MainActivity : Activity() {
                 speaking.decrementAndGet()
             }
         }
+    }
+
+    /* सवाल बोलने के बाद अपने आप "हाँ / नहीं" सुनना */
+    private fun listenAgain(tries: Int) {
+        if (!resumed) return
+        if (speaking.get() > 0 && tries < 200) web.postDelayed({ listenAgain(tries + 1) }, 150)
+        else js("(function(){var y=document.getElementById('yn'),g=document.getElementById('g');if(y&&g&&!y.hidden)g.click()})()")
     }
 
     private fun fail(code: String) {

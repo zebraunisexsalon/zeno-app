@@ -56,6 +56,10 @@ w('app/src/main/AndroidManifest.xml', r'''
   <uses-permission android:name="android.permission.INTERNET"/>
   <uses-permission android:name="android.permission.RECORD_AUDIO"/>
   <uses-permission android:name="android.permission.CALL_PHONE"/>
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+  <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+  <uses-permission android:name="android.permission.WAKE_LOCK"/>
   <uses-feature android:name="android.hardware.telephony" android:required="false"/>
   <queries><intent><action android:name="android.speech.RecognitionService"/></intent></queries>
   <application android:label="Zeno" android:icon="@drawable/icon" android:theme="@style/Z" android:allowBackup="false">
@@ -66,6 +70,7 @@ w('app/src/main/AndroidManifest.xml', r'''
         <category android:name="android.intent.category.LAUNCHER"/>
       </intent-filter>
     </activity>
+    <service android:name=".ZenoService" android:exported="false" android:foregroundServiceType="microphone"/>
   </application>
 </manifest>
 ''')
@@ -85,8 +90,11 @@ import android.Manifest
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.media.AudioAttributes
+import android.net.Uri
+import android.os.Build
+import android.view.WindowManager
 import android.media.AudioFormat
+import android.media.AudioRecord
 import android.media.AudioTrack
 import android.os.Bundle
 import android.speech.RecognitionListener
@@ -99,20 +107,7 @@ import android.webkit.WebViewClient
 import android.widget.Toast
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
-import com.k2fsa.sherpa.onnx.GeneratedAudio
-import com.k2fsa.sherpa.onnx.OfflineTts
-import com.k2fsa.sherpa.onnx.OfflineTtsConfig
-import com.k2fsa.sherpa.onnx.OfflineTtsModelConfig
-import com.k2fsa.sherpa.onnx.OfflineTtsVitsModelConfig
 import org.json.JSONArray
-import java.io.File
-import android.media.AudioRecord
-import android.media.MediaRecorder
-import com.k2fsa.sherpa.onnx.FeatureConfig
-import com.k2fsa.sherpa.onnx.KeywordSpotter
-import com.k2fsa.sherpa.onnx.KeywordSpotterConfig
-import com.k2fsa.sherpa.onnx.OnlineModelConfig
-import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -121,6 +116,7 @@ private const val SHIM = """
 (function(){
 var n=window.ZenoNative;
 window.ZenoCall=true;
+window.ZenoBg=true;
 window.SpeechSynthesisUtterance=function(t){this.text=t};
 Object.defineProperty(window,'speechSynthesis',{configurable:true,value:{
 getVoices:function(){return []},
@@ -144,7 +140,6 @@ class MainActivity : Activity() {
     private var recognizer: SpeechRecognizer? = null
     private val voiceThread = Executors.newSingleThreadExecutor()
     private val turn = AtomicInteger()
-    private var tts: OfflineTts? = null
 
     @Volatile private var resumed = false
     @Volatile private var alive = true
@@ -186,6 +181,9 @@ class MainActivity : Activity() {
                         'S' -> speak(m.substring(1))
                         'C' -> turn.incrementAndGet()
                         'L' -> listen()
+                        'Q' -> pushSwitch()
+                        'B' -> setOutside(m == "B1")
+                        'P' -> prefs(this).edit().putString("contacts", m.substring(1)).apply()
                     }
                 }
             }
@@ -194,7 +192,9 @@ class MainActivity : Activity() {
             Toast.makeText(this, "Play Store में Android System WebView अपडेट कीजिए", Toast.LENGTH_LONG).show()
         }
         web.loadUrl(SITE + "/zeno.html")
-        voiceThread.execute { loadVoice() }
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        Shared.onSwitch = { runOnUiThread { pushSwitch() } }
+        voiceThread.execute { if (Shared.voice(this) == null) runOnUiThread { Toast.makeText(this, "आवाज़ लोड नहीं हुई", Toast.LENGTH_LONG).show() } }
         Thread { wakeLoop() }.start()
         if (!micAllowed()) requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
     }
@@ -207,55 +207,62 @@ class MainActivity : Activity() {
             requestPermissions(arrayOf(Manifest.permission.CALL_PHONE), 2)
             return
         }
-        dial(Intent.ACTION_CALL, number)
+        if (!placeCall(this, number)) Toast.makeText(this, "कॉल नहीं लग पाई", Toast.LENGTH_LONG).show()
     }
 
-    private fun dial(action: String, number: String) {
+    private fun dialer(number: String) {
         try {
-            startActivity(Intent(action, android.net.Uri.parse(number)))
+            startActivity(Intent(Intent.ACTION_DIAL, Uri.parse(number)))
         } catch (e: Exception) {
             Toast.makeText(this, "कॉल नहीं लग पाई", Toast.LENGTH_LONG).show()
         }
     }
 
+    private fun pushSwitch() = js("window.__zbg&&__zbg(" + prefs(this).getBoolean("bg", false) + ")")
+
+    private fun setOutside(on: Boolean) {
+        if (!on) {
+            prefs(this).edit().putBoolean("bg", false).apply()
+            stopService(Intent(this, ZenoService::class.java))
+            pushSwitch()
+            return
+        }
+        val need = mutableListOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CALL_PHONE)
+        if (Build.VERSION.SDK_INT >= 33) need.add(Manifest.permission.POST_NOTIFICATIONS)
+        val missing = need.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (missing.isEmpty()) enableOutside() else requestPermissions(missing.toTypedArray(), 3)
+    }
+
+    private fun enableOutside() {
+        prefs(this).edit().putBoolean("bg", true).apply()
+        startOutside()
+        pushSwitch()
+    }
+
+    private fun startOutside() {
+        try {
+            startForegroundService(Intent(this, ZenoService::class.java))
+        } catch (e: Exception) {
+            Toast.makeText(this, "बाहर सुनना चालू नहीं हुआ", Toast.LENGTH_LONG).show()
+        }
+    }
+
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        if (requestCode == 3) {
+            if (micAllowed() && checkSelfPermission(Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED) enableOutside()
+            else Toast.makeText(this, "माइक और फ़ोन की इजाज़त चाहिए", Toast.LENGTH_LONG).show()
+            return
+        }
         val number = wanted
         if (requestCode != 2 || number == null) return
         wanted = null
         val ok = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
-        dial(if (ok) Intent.ACTION_CALL else Intent.ACTION_DIAL, number)
+        if (ok) call(number) else dialer(number)
     }
 
     private fun micAllowed() = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
     private fun js(code: String) = runOnUiThread { web.evaluateJavascript(code, null) }
-
-    private fun copyAsset(path: String, out: File) {
-        val children = assets.list(path) ?: emptyArray()
-        if (children.isEmpty()) {
-            out.parentFile?.mkdirs()
-            assets.open(path).use { i -> out.outputStream().use { o -> i.copyTo(o) } }
-        } else {
-            out.mkdirs()
-            for (c in children) copyAsset(path + "/" + c, File(out, c))
-        }
-    }
-
-    private fun loadVoice() {
-        try {
-            val dir = File(filesDir, "voice")
-            val done = File(filesDir, "voice.ok")
-            if (!done.exists()) {
-                copyAsset("voice", dir)
-                done.createNewFile()
-            }
-            val d = dir.absolutePath
-            val vits = OfflineTtsVitsModelConfig(model = d + "/model.onnx", tokens = d + "/tokens.txt", dataDir = d + "/espeak-ng-data")
-            tts = OfflineTts(config = OfflineTtsConfig(model = OfflineTtsModelConfig(vits = vits, numThreads = 2)))
-        } catch (e: Throwable) {
-            runOnUiThread { Toast.makeText(this, "आवाज़ लोड नहीं हुई", Toast.LENGTH_LONG).show() }
-        }
-    }
 
     private fun speak(text: String) {
         val mine = turn.incrementAndGet()
@@ -265,8 +272,8 @@ class MainActivity : Activity() {
                 for (part in text.split(Regex("(?<=[।?!])"))) {
                     if (mine != turn.get()) break
                     if (part.isBlank()) continue
-                    val audio = tts?.generate(part, speed = 1.1f) ?: break
-                    if (mine == turn.get()) play(audio, mine)
+                    val audio = Shared.voice(this)?.generate(part, speed = 1.1f) ?: break
+                    if (mine == turn.get()) play(audio) { mine != turn.get() }
                 }
             } catch (e: Throwable) {
                 runOnUiThread { Toast.makeText(this, "आवाज़ नहीं चली", Toast.LENGTH_SHORT).show() }
@@ -275,27 +282,6 @@ class MainActivity : Activity() {
                 speaking.decrementAndGet()
             }
         }
-    }
-
-    private fun play(audio: GeneratedAudio, mine: Int) {
-        val n = audio.samples.size
-        if (n == 0) return
-        val track = AudioTrack.Builder()
-            .setAudioAttributes(AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_MEDIA)
-                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
-            .setAudioFormat(AudioFormat.Builder()
-                .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
-                .setSampleRate(audio.sampleRate)
-                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
-            .setBufferSizeInBytes(n * 4)
-            .setTransferMode(AudioTrack.MODE_STATIC)
-            .build()
-        track.write(audio.samples, 0, n, AudioTrack.WRITE_BLOCKING)
-        track.play()
-        val end = System.currentTimeMillis() + n * 1000L / audio.sampleRate + 1500
-        while (mine == turn.get() && track.playbackHeadPosition < n && System.currentTimeMillis() < end) Thread.sleep(20)
-        track.release()
     }
 
     private fun fail(code: String) {
@@ -353,46 +339,9 @@ class MainActivity : Activity() {
             .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5))
     }
 
-    /* "हाय ज़ेनो": ऐप स्क्रीन पर खुला हो तब फ़ोन के अंदर ही सुनता है, आवाज़ कहीं नहीं भेजता */
-    private fun loadSpotter(): KeywordSpotter? {
-        val prefs = getSharedPreferences("zeno", MODE_PRIVATE)
-        val version = packageManager.getPackageInfo(packageName, 0).versionName
-        val key = "wakeFail" + version
-        val fails = prefs.getInt(key, 0)
-        if (fails >= 2) return null
-        prefs.edit().putInt(key, fails + 1).commit()
-        return try {
-            val transducer = OnlineTransducerModelConfig(encoder = "wake/encoder.onnx", decoder = "wake/decoder.onnx", joiner = "wake/joiner.onnx")
-            val config = KeywordSpotterConfig(
-                featConfig = FeatureConfig(sampleRate = 16000, featureDim = 80),
-                modelConfig = OnlineModelConfig(transducer = transducer, tokens = "wake/tokens.txt", numThreads = 1),
-                maxActivePaths = 8, keywordsFile = "wake/keywords.txt",
-                keywordsScore = 3.0f, keywordsThreshold = 0.05f, numTrailingBlanks = 1)
-            val spotter = KeywordSpotter(assetManager = assets, config = config)
-            prefs.edit().putInt(key, 0).commit()
-            spotter
-        } catch (e: Throwable) {
-            runOnUiThread { Toast.makeText(this, "हाय ज़ेनो चालू नहीं हुआ", Toast.LENGTH_LONG).show() }
-            null
-        }
-    }
-
-    private fun openMic(): AudioRecord? {
-        return try {
-            val min = AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-            val rec = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, 16000, AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT, maxOf(min, 16000))
-            if (rec.state != AudioRecord.STATE_INITIALIZED) { rec.release(); return null }
-            rec.startRecording()
-            rec
-        } catch (e: Exception) {
-            null
-        }
-    }
-
     private fun wakeLoop() {
         try {
-            val spotter = loadSpotter() ?: return
+            val spotter = Shared.spotter(this) ?: return
             val buf = ShortArray(1600)
             var rec: AudioRecord? = null
             var stream = spotter.createStream("")
@@ -422,7 +371,6 @@ class MainActivity : Activity() {
             }
             rec?.release()
             stream.release()
-            spotter.release()
         } catch (e: Throwable) {
             micHeld = false
         }
@@ -431,16 +379,21 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         resumed = true
+        Shared.front = true
         quietUntil = 0L
+        if (prefs(this).getBoolean("bg", false) && micAllowed()) startOutside()
+        pushSwitch()
     }
 
     override fun onDestroy() {
         alive = false
+        Shared.onSwitch = null
         super.onDestroy()
     }
 
     override fun onPause() {
         resumed = false
+        Shared.front = false
         turn.incrementAndGet()
         recognizer?.destroy()
         recognizer = null
@@ -449,6 +402,8 @@ class MainActivity : Activity() {
     }
 }
 ''')
+
+w('app/src/main/java/com/zebra/zeno/ZenoService.kt', open('ZenoService.kt', encoding='utf-8').read())
 
 def get(url, path):
     os.makedirs(os.path.dirname(path) or '.', exist_ok=True)

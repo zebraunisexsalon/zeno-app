@@ -17,7 +17,6 @@ import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
-import android.media.ToneGenerator
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -237,22 +236,13 @@ class ZenoService : Service() {
                     spotter.reset(stream)
                     busy = true
                     busySince = System.currentTimeMillis()
-                    main.post { beep(); main.postDelayed({ hear() }, 350) }
+                    main.post { say("जी, बोलिए रोशन जी।", listenNext = true) }
                 }
             }
             rec?.release()
             stream.release()
         } catch (e: Throwable) {
             main.post { stopSelf() }
-        }
-    }
-
-    private fun beep() {
-        try {
-            val tone = ToneGenerator(AudioManager.STREAM_MUSIC, 90)
-            tone.startTone(ToneGenerator.TONE_PROP_BEEP, 180)
-            main.postDelayed({ tone.release() }, 300)
-        } catch (e: Exception) {
         }
     }
 
@@ -270,7 +260,7 @@ class ZenoService : Service() {
             override fun onResults(results: Bundle) {
                 handle(results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION) ?: arrayListOf())
             }
-            override fun onError(error: Int) { say("सुनाई नहीं दिया।") }
+            override fun onError(error: Int) { say("माफ़ कीजिए रोशन जी, सुनाई नहीं दिया।") }
             override fun onReadyForSpeech(params: Bundle?) {}
             override fun onBeginningOfSpeech() {}
             override fun onRmsChanged(rmsdB: Float) {}
@@ -301,21 +291,21 @@ class ZenoService : Service() {
                 val names = c.getJSONArray(2)
                 (0 until names.length()).any { t.contains(norm(names.getString(it))) }
             }
-            if (found.size > 1) { say("एक बार में एक ही नाम बोलिए।"); return }
+            if (found.size > 1) { say("रोशन जी, एक बार में एक ही नाम बोलिए।"); return }
             if (found.size == 1) {
                 val number = "tel:+91" + found[0].getString(0)
                 val name = found[0].getString(1)
-                say(name + " को कॉल लगा रहा हूँ।") {
+                say("जी रोशन जी, " + name + " को कॉल लगा रहा हूँ।") {
                     if (checkSelfPermission(Manifest.permission.CALL_PHONE) != PackageManager.PERMISSION_GRANTED || !placeCall(this, number))
-                        say("कॉल नहीं लग पाई।")
+                        say("माफ़ कीजिए रोशन जी, कॉल नहीं लग पाई।")
                 }
                 return
             }
         }
-        say(if (asked) "नाम समझ नहीं आया।" else "ऐप के बाहर से अभी सिर्फ़ कॉल होती है।")
+        say(if (asked) "माफ़ कीजिए रोशन जी, नाम समझ नहीं आया।" else "रोशन जी, ऐप के बाहर से अभी सिर्फ़ कॉल होती है।")
     }
 
-    private fun say(text: String, after: () -> Unit = {}) {
+    private fun say(text: String, listenNext: Boolean = false, after: () -> Unit = {}) {
         busy = true
         busySince = System.currentTimeMillis()
         Thread {
@@ -323,7 +313,10 @@ class ZenoService : Service() {
                 Shared.voice(this)?.generate(text, speed = 1.1f)?.let { audio -> play(audio) { !alive } }
             } catch (e: Throwable) {
             }
-            main.post { done(); if (alive) after() }
+            main.post {
+                if (listenNext && alive) { busySince = System.currentTimeMillis(); hear() }
+                else { done(); if (alive) after() }
+            }
         }.start()
     }
 

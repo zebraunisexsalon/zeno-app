@@ -365,14 +365,35 @@ class MainActivity : Activity() {
                 if (found) {
                     r.release(); rec = null; micHeld = false
                     spotter.reset(stream)
-                    quietUntil = System.currentTimeMillis() + 2000
-                    js("(function(){var g=document.getElementById('g'),m=document.getElementById('main');if(g&&m&&!m.hidden)g.click()})()")
+                    quietUntil = System.currentTimeMillis() + 5000
+                    runOnUiThread { wake() }
                 }
             }
             rec?.release()
             stream.release()
         } catch (e: Throwable) {
             micHeld = false
+        }
+    }
+
+    /* "हाय ज़ेनो" सुनते ही: पहले "जी, बोलिए", फिर सुनना। "आवाज़ बंद" हो तो सीधे सुनना */
+    private fun wake() {
+        val tap = "(function(){var g=document.getElementById('g'),m=document.getElementById('main');if(g&&m&&!m.hidden)g.click()})()"
+        web.evaluateJavascript("(function(){var m=document.getElementById('main');return !m||m.hidden?'off':localStorage.getItem('zmute')==='1'?'mute':'talk'})()") { state ->
+            if (state.contains("mute")) js(tap)
+            else if (state.contains("talk")) {
+                val mine = turn.incrementAndGet()
+                speaking.incrementAndGet()
+                voiceThread.execute {
+                    try {
+                        Shared.voice(this)?.generate("जी, बोलिए रोशन जी।", speed = 1.1f)?.let { audio -> play(audio) { mine != turn.get() } }
+                    } catch (e: Throwable) {
+                    } finally {
+                        speaking.decrementAndGet()
+                        if (mine == turn.get()) js(tap)
+                    }
+                }
+            }
         }
     }
 

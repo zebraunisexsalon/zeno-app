@@ -297,8 +297,9 @@ class MainActivity : Activity() {
         js("window.__zr&&(__zr.error('" + code + "'),__zr.end())")
     }
 
-    private fun listen() {
-        turn.incrementAndGet()
+    /* गोला दबाने के बाद 15 सेकंड तक सुनते रहना */
+    private fun listen(until: Long = System.currentTimeMillis() + 15000) {
+        val mine = turn.incrementAndGet()
         if (!micAllowed()) {
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
             fail("not-allowed")
@@ -311,22 +312,28 @@ class MainActivity : Activity() {
         }
         quietUntil = System.currentTimeMillis() + 20000
         if (micHeld) {
-            web.postDelayed({ if (resumed) listen() }, 150)
+            web.postDelayed({ if (resumed && turn.get() == mine) listen(until) }, 150)
             return
         }
         recognizer?.destroy()
         val r = SpeechRecognizer.createSpeechRecognizer(this)
         recognizer = r
         r.setRecognitionListener(object : RecognitionListener {
+            private fun again(code: String) {
+                if (code == "no-speech" && resumed && turn.get() == mine && System.currentTimeMillis() < until)
+                    web.postDelayed({ if (resumed && turn.get() == mine) listen(until) }, 150)
+                else fail(code)
+            }
+
             override fun onResults(results: Bundle) {
                 quietUntil = System.currentTimeMillis() + 500
                 val list = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                if (list.isNullOrEmpty()) fail("no-speech")
+                if (list.isNullOrEmpty()) again("no-speech")
                 else js("window.__zr&&(__zr.result(" + JSONArray(list).toString() + "),__zr.end())")
             }
 
             override fun onError(error: Int) {
-                fail(when (error) {
+                again(when (error) {
                     SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "not-allowed"
                     SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "network"
                     else -> "no-speech"

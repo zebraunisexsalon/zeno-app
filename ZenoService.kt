@@ -225,7 +225,7 @@ class ZenoService : Service() {
         return START_NOT_STICKY
     }
 
-    private fun show() {
+    private fun show(info: String = "\"हाय ज़ेनो\" बोलकर पूछिए") {
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         manager.createNotificationChannel(NotificationChannel("zeno", "Zeno", NotificationManager.IMPORTANCE_LOW))
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
@@ -234,7 +234,9 @@ class ZenoService : Service() {
         val note = Notification.Builder(this, "zeno")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentTitle("Zeno बाहर सुन रहा है")
-            .setContentText("\"हाय ज़ेनो\" बोलकर पूछिए")
+            .setContentText(info)
+            .setStyle(Notification.BigTextStyle().bigText(info))
+            .setOnlyAlertOnce(true)
             .setContentIntent(open)
             .addAction(Notification.Action.Builder(none, "Close", close).build())
             .setOngoing(true)
@@ -250,8 +252,20 @@ class ZenoService : Service() {
             var rec: AudioRecord? = null
             val stream = spotter.createStream("")
             val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val clock = java.text.SimpleDateFormat("h:mm", java.util.Locale.US)
+            var level = 0
+            var heard = 0
+            var told = 0L
+            var mic = "शुरू हो रहा"
             while (alive) {
                 val now = System.currentTimeMillis()
+                /* जाँच की लाइन: माइक, आवाज़ का ज़ोर (0-100), कितनी बार नाम सुना */
+                if (now - told > 3000) {
+                    told = now
+                    val line = "माइक: " + mic + " • आवाज़: " + level + " • \"हाय ज़ेनो\" सुना: " + heard + " बार • " + clock.format(java.util.Date(now))
+                    main.post { if (alive) try { show(line) } catch (e: Exception) {} }
+                    level = 0
+                }
                 if (busy && ((!talking && now - busySince > 20000) || Shared.front)) {
                     busy = false
                     main.post { recognizer?.destroy(); recognizer = null }
@@ -264,9 +278,11 @@ class ZenoService : Service() {
                     continue
                 }
                 val r = rec ?: openMic().also { rec = it }
-                if (r == null) { Thread.sleep(1000); continue }
+                if (r == null) { mic = "बंद (नहीं मिला)"; Thread.sleep(1000); continue }
                 val n = r.read(buf, 0, buf.size)
-                if (n <= 0) { r.release(); rec = null; Thread.sleep(500); continue }
+                if (n <= 0) { mic = "बंद (पढ़ नहीं पाया)"; r.release(); rec = null; Thread.sleep(500); continue }
+                mic = "चालू"
+                for (i in 0 until n) level = maxOf(level, Math.abs(buf[i].toInt()) * 100 / 32768)
                 stream.acceptWaveform(boost(buf, n), 16000)
                 var found = false
                 while (!found && spotter.isReady(stream)) {
@@ -276,6 +292,8 @@ class ZenoService : Service() {
                 if (found) {
                     r.release(); rec = null
                     spotter.reset(stream)
+                    heard++
+                    told = 0L
                     busy = true
                     busySince = System.currentTimeMillis()
                     main.post { say("जी, बोलिए रोशन जी।", listenNext = true) }
@@ -293,7 +311,8 @@ class ZenoService : Service() {
         busy = false
     }
 
-    private fun hear(again: Boolean = false) {
+    /* "जी, बोलिए" के बाद भी 15 सेकंड तक सुनते रहना */
+    private fun hear(again: Boolean = false, until: Long = System.currentTimeMillis() + if (again) 6000 else 15000) {
         if (!alive || Shared.front || !SpeechRecognizer.isRecognitionAvailable(this)) { done(); return }
         recognizer?.destroy()
         val r = SpeechRecognizer.createSpeechRecognizer(this)
@@ -303,6 +322,12 @@ class ZenoService : Service() {
                 handle(results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION) ?: arrayListOf())
             }
             override fun onError(error: Int) {
+                if (alive && !Shared.front && System.currentTimeMillis() < until && (error == SpeechRecognizer.ERROR_NO_MATCH ||
+                        error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)) {
+                    busySince = System.currentTimeMillis()
+                    main.postDelayed({ if (alive && busy) hear(again, until) }, 150)
+                    return
+                }
                 if (again) say("माफ़ कीजिए रोशन जी, सुनाई नहीं दिया।")
                 else say("रोशन जी, एक बार फिर बोलिए।", listenNext = true, retry = true)
             }

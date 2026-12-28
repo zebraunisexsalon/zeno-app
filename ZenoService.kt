@@ -123,6 +123,17 @@ fun openMic(): AudioRecord? {
     }
 }
 
+/* दूर की धीमी आवाज़ को ज़्यादा से ज़्यादा 8 गुना तक तेज़ करना */
+private var loud = 0f
+
+fun boost(buf: ShortArray, n: Int): FloatArray {
+    var peak = 0f
+    for (i in 0 until n) peak = maxOf(peak, Math.abs(buf[i] / 32768.0f))
+    loud = maxOf(peak, loud * 0.95f)
+    val gain = (0.5f / maxOf(loud, 0.001f)).coerceIn(1f, 8f)
+    return FloatArray(n) { (buf[it] / 32768.0f * gain).coerceIn(-1f, 1f) }
+}
+
 fun play(audio: GeneratedAudio, stop: () -> Boolean) {
     val n = audio.samples.size
     if (n == 0) return
@@ -256,7 +267,7 @@ class ZenoService : Service() {
                 if (r == null) { Thread.sleep(1000); continue }
                 val n = r.read(buf, 0, buf.size)
                 if (n <= 0) { r.release(); rec = null; Thread.sleep(500); continue }
-                stream.acceptWaveform(FloatArray(n) { buf[it] / 32768.0f }, 16000)
+                stream.acceptWaveform(boost(buf, n), 16000)
                 var found = false
                 while (!found && spotter.isReady(stream)) {
                     spotter.decode(stream)
@@ -282,7 +293,7 @@ class ZenoService : Service() {
         busy = false
     }
 
-    private fun hear() {
+    private fun hear(again: Boolean = false) {
         if (!alive || Shared.front || !SpeechRecognizer.isRecognitionAvailable(this)) { done(); return }
         recognizer?.destroy()
         val r = SpeechRecognizer.createSpeechRecognizer(this)
@@ -291,7 +302,10 @@ class ZenoService : Service() {
             override fun onResults(results: Bundle) {
                 handle(results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION) ?: arrayListOf())
             }
-            override fun onError(error: Int) { say("माफ़ कीजिए रोशन जी, सुनाई नहीं दिया।") }
+            override fun onError(error: Int) {
+                if (again) say("माफ़ कीजिए रोशन जी, सुनाई नहीं दिया।")
+                else say("रोशन जी, एक बार फिर बोलिए।", listenNext = true, retry = true)
+            }
             override fun onReadyForSpeech(params: Bundle?) {}
             override fun onBeginningOfSpeech() {}
             override fun onRmsChanged(rmsdB: Float) {}
@@ -412,7 +426,7 @@ class ZenoService : Service() {
         }
     }
 
-    private fun say(text: String, listenNext: Boolean = false, after: () -> Unit = {}) {
+    private fun say(text: String, listenNext: Boolean = false, retry: Boolean = false, after: () -> Unit = {}) {
         busy = true
         busySince = System.currentTimeMillis()
         talking = true
@@ -423,7 +437,7 @@ class ZenoService : Service() {
             }
             main.post {
                 talking = false
-                if (listenNext && alive) { busySince = System.currentTimeMillis(); hear() }
+                if (listenNext && alive) { busySince = System.currentTimeMillis(); hear(retry) }
                 else { done(); if (alive) after() }
             }
         }.start()

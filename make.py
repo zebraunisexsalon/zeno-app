@@ -364,7 +364,7 @@ class MainActivity : Activity() {
                 if (r == null) { Thread.sleep(1000); continue }
                 val n = r.read(buf, 0, buf.size)
                 if (n <= 0) { r.release(); rec = null; micHeld = false; Thread.sleep(500); continue }
-                stream.acceptWaveform(FloatArray(n) { buf[it] / 32768.0f }, 16000)
+                stream.acceptWaveform(boost(buf, n), 16000)
                 var found = false
                 while (!found && spotter.isReady(stream)) {
                     spotter.decode(stream)

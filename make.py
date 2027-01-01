@@ -100,6 +100,8 @@ import android.os.Bundle
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
@@ -171,6 +173,21 @@ class MainActivity : Activity() {
                 }
             }
         }
+        web.webChromeClient = object : WebChromeClient() {
+            override fun onShowFileChooser(view: WebView, callback: ValueCallback<Array<Uri>>, params: WebChromeClient.FileChooserParams): Boolean {
+                picker?.onReceiveValue(null)
+                picker = callback
+                val i = Intent(Intent.ACTION_GET_CONTENT).addCategory(Intent.CATEGORY_OPENABLE).setType("image/*")
+                if (params.mode == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE) i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                return try {
+                    startActivityForResult(i, 4)
+                    true
+                } catch (e: Exception) {
+                    picker = null
+                    false
+                }
+            }
+        }
         setContentView(web)
         if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER) &&
             WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
@@ -201,6 +218,18 @@ class MainActivity : Activity() {
     }
 
     private var wanted: String? = null
+    private var picker: ValueCallback<Array<Uri>>? = null
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != 4) return
+        val clip = data?.clipData
+        val uris: Array<Uri>? = if (resultCode != RESULT_OK) null
+            else if (clip != null) Array(clip.itemCount) { clip.getItemAt(it).uri }
+            else data?.data?.let { arrayOf(it) }
+        picker?.onReceiveValue(uris)
+        picker = null
+    }
 
     private fun call(number: String) {
         if (checkSelfPermission(Manifest.permission.CALL_PHONE) != PackageManager.PERMISSION_GRANTED) {

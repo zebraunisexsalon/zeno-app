@@ -49,6 +49,7 @@ android {
 dependencies {
   implementation files('libs/sherpa-onnx.aar')
   implementation 'androidx.webkit:webkit:1.11.0'
+  implementation 'androidx.core:core:1.13.1'
 }
 ''')
 w('app/src/main/AndroidManifest.xml', r'''
@@ -70,6 +71,9 @@ w('app/src/main/AndroidManifest.xml', r'''
         <category android:name="android.intent.category.LAUNCHER"/>
       </intent-filter>
     </activity>
+    <provider android:name="androidx.core.content.FileProvider" android:authorities="com.zebra.zeno.files" android:exported="false" android:grantUriPermissions="true">
+      <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/paths"/>
+    </provider>
     <service android:name=".ZenoService" android:exported="false" android:foregroundServiceType="microphone"/>
   </application>
 </manifest>
@@ -79,6 +83,7 @@ base = '''
     <item name="android:statusBarColor">@color/bg</item>
     <item name="android:navigationBarColor">@color/bg</item>
 '''
+w('app/src/main/res/xml/paths.xml', '<paths><cache-path name="cam" path="cam/"/></paths>\n')
 w('app/src/main/res/values/colors.xml', '<resources><color name="bg">#0E0D12</color></resources>\n')
 w('app/src/main/res/values/styles.xml', '<resources><style name="Z" parent="@android:style/Theme.Material.NoActionBar">' + base + '</style></resources>\n')
 w('app/src/main/res/values-v31/styles.xml', '<resources><style name="Z" parent="@android:style/Theme.Material.NoActionBar">' + base + '<item name="android:windowSplashScreenBackground">@color/bg</item><item name="android:windowSplashScreenAnimatedIcon">@android:color/transparent</item></style></resources>\n')
@@ -177,6 +182,7 @@ class MainActivity : Activity() {
             override fun onShowFileChooser(view: WebView, callback: ValueCallback<Array<Uri>>, params: WebChromeClient.FileChooserParams): Boolean {
                 picker?.onReceiveValue(null)
                 picker = callback
+                if (params.isCaptureEnabled && openCamera()) return true
                 val i = Intent(Intent.ACTION_GET_CONTENT).addCategory(Intent.CATEGORY_OPENABLE).setType("image/*")
                 if (params.mode == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE) i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
                 return try {
@@ -219,9 +225,37 @@ class MainActivity : Activity() {
 
     private var wanted: String? = null
     private var picker: ValueCallback<Array<Uri>>? = null
+    private var shot: Uri? = null
+
+    /* सीधा कैमरा: फ़ोटो ऐप के अंदर की अस्थायी जगह में बनती है, गैलरी में नहीं जाती */
+    private fun openCamera(): Boolean {
+        return try {
+            val dir = java.io.File(cacheDir, "cam")
+            dir.mkdirs()
+            dir.listFiles()?.forEach { if (System.currentTimeMillis() - it.lastModified() > 600000) it.delete() }
+            val u = androidx.core.content.FileProvider.getUriForFile(this, "com.zebra.zeno.files", java.io.File(dir, "p" + System.currentTimeMillis() + ".jpg"))
+            val i = Intent(android.provider.MediaStore.ACTION_IMAGE_CAPTURE)
+                .putExtra(android.provider.MediaStore.EXTRA_OUTPUT, u)
+                .addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            i.clipData = android.content.ClipData.newRawUri("photo", u)
+            shot = u
+            startActivityForResult(i, 5)
+            true
+        } catch (e: Exception) {
+            shot = null
+            false
+        }
+    }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == 5) {
+            val u = shot
+            picker?.onReceiveValue(if (resultCode == RESULT_OK && u != null) arrayOf(u) else null)
+            picker = null
+            shot = null
+            return
+        }
         if (requestCode != 4) return
         val clip = data?.clipData
         val uris: Array<Uri>? = if (resultCode != RESULT_OK) null
